@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+config.toml
+.DS_Store
