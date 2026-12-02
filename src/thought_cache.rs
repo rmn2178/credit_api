@@ -1,3 +1,4 @@
+use crate::storage::Storage;
 use crate::usage::UsageMetadata;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -7,23 +8,45 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// Official Vertex AI fallback string when a cached `thoughtSignature` is unavailable
-/// (for example after a gateway restart mid-conversation).
+/// Official Vertex AI fallback string when a cached `thoughtSignature` is unavailable.
 pub const FALLBACK_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
-/// Maximum cached tool_call_id -> thoughtSignature mappings before pruning old entries.
+/// Maximum cached tool_call_id -> thoughtSignature mappings in RAM before pruning old entries.
 const MAX_CACHE_ENTRIES: usize = 10_000;
 
-/// Thread-safe, bounded cache mapping OpenAI `tool_call.id` -> Vertex AI `thoughtSignature`.
+/// Retention window (7 days) for SQLite-persisted signatures.
+const SIGNATURE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Thread-safe, bounded, optionally SQLite-backed cache mapping `tool_call.id` -> `thoughtSignature`.
+/// Reads are always served from the in-memory `DashMap` in nanoseconds; writes persist to SQLite
+/// asynchronously on a blocking pool so zero disk I/O touches the HTTP streaming path.
 #[derive(Clone, Default)]
 pub struct ThoughtSignatureCache {
     store: Arc<DashMap<String, (String, Instant)>>,
+    storage: Option<Storage>,
 }
 
 impl ThoughtSignatureCache {
     pub fn new() -> Self {
         Self {
             store: Arc::new(DashMap::new()),
+            storage: None,
+        }
+    }
+
+    /// Create a cache backed by SQLite, pre-loading recent signatures from disk.
+    pub fn with_storage(storage: Storage) -> Self {
+        let store = Arc::new(DashMap::new());
+        if let Ok(rows) = storage.load_recent_thought_signatures(SIGNATURE_TTL_SECS, MAX_CACHE_ENTRIES)
+        {
+            let now = Instant::now();
+            for (id, sig) in rows {
+                store.insert(id, (sig, now));
+            }
+        }
+        Self {
+            store,
+            storage: Some(storage),
         }
     }
 
@@ -34,15 +57,26 @@ impl ThoughtSignatureCache {
         if self.store.len() >= MAX_CACHE_ENTRIES {
             self.prune_oldest(MAX_CACHE_ENTRIES / 5);
         }
-        self.store.insert(tool_call_id, (signature, Instant::now()));
+        self.store
+            .insert(tool_call_id.clone(), (signature.clone(), Instant::now()));
+
+        if let Some(storage) = self.storage.clone() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = storage.upsert_thought_signature(&tool_call_id, &signature);
+                });
+            } else {
+                let _ = storage.upsert_thought_signature(&tool_call_id, &signature);
+            }
+        }
     }
 
     pub fn get(&self, tool_call_id: &str) -> Option<String> {
-        self.store.get(tool_call_id).map(|entry| entry.value().0.clone())
+        self.store
+            .get(tool_call_id)
+            .map(|entry| entry.value().0.clone())
     }
 
-    /// Returns the cached signature, or Vertex AI's official fallback bypass string
-    /// if the gateway restarted mid-session or the client synthesized an unknown ID.
     pub fn get_or_fallback(&self, tool_call_id: &str) -> String {
         self.get(tool_call_id)
             .unwrap_or_else(|| FALLBACK_THOUGHT_SIGNATURE.to_string())
@@ -70,7 +104,7 @@ impl ThoughtSignatureCache {
 }
 
 // ============================================================================
-// Vertex AI Wire Types (CamelCase as required by Vertex REST API)
+// Vertex AI Wire Types (CamelCase + snake_case aliases for resilient parsing)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,8 +160,6 @@ pub struct VertexFunctionResponse {
     pub response: Value,
 }
 
-/// Per-stream state tracked across SSE chunks so `role`, `tool_calls` indices,
-/// cross-chunk `finish_reason`, and `usageMetadata` are always spec-compliant.
 #[derive(Debug)]
 pub struct StreamTranslationState {
     pub response_id: String,
@@ -163,12 +195,9 @@ fn unix_timestamp() -> u64 {
 }
 
 // ============================================================================
-// 1. EXTRACT & CACHE: Vertex AI SSE Chunk -> OpenAI Streaming Chunk
+// 1. OpenAI SSE & JSON Response Translation
 // ============================================================================
 
-/// Parses a single `data: {...}` JSON payload from Vertex AI `streamGenerateContent?alt=sse`,
-/// caches any `thoughtSignature` attached to `functionCall` parts (or carried over from a
-/// preceding thought part in the same chunk), and returns an OpenAI `chat.completion.chunk`.
 pub fn translate_vertex_sse_to_openai_chunk(
     raw_sse_data: &str,
     cache: &ThoughtSignatureCache,
@@ -194,8 +223,6 @@ pub fn translate_vertex_sse_to_openai_chunk(
 
     let mut delta_text = String::new();
     let mut openai_tool_calls: Vec<Value> = Vec::new();
-    // Some Gemini builds attach `thoughtSignature` on a `thought: true` part immediately
-    // before the first `functionCall` part in the same chunk. Carry it forward if so.
     let mut carried_signature: Option<String> = None;
 
     for part in parts {
@@ -280,7 +307,6 @@ pub fn translate_vertex_sse_to_openai_chunk(
     }))
 }
 
-/// Build the final OpenAI usage-only SSE chunk when `stream_options.include_usage` is enabled.
 pub fn build_openai_usage_chunk(state: &StreamTranslationState) -> Option<Value> {
     if !state.include_usage {
         return None;
@@ -296,8 +322,6 @@ pub fn build_openai_usage_chunk(state: &StreamTranslationState) -> Option<Value>
     }))
 }
 
-/// Translate a non-streaming Vertex AI `:generateContent` JSON response into an OpenAI
-/// `chat.completion` object, caching any `thoughtSignature` values along the way.
 pub fn translate_vertex_json_to_openai(
     payload: &Value,
     model: &str,
@@ -436,18 +460,9 @@ fn vertex_usage_to_openai_json(usage: &UsageMetadata) -> Value {
 }
 
 // ============================================================================
-// 2. RE-INJECT & TRANSLATE: OpenAI Chat Completions Request -> Vertex AI Body
+// 2. OpenAI Request -> Vertex AI Request Translation
 // ============================================================================
 
-/// Builds a complete Vertex AI `generateContent` / `streamGenerateContent` request body
-/// from an OpenAI `/v1/chat/completions` JSON payload, handling:
-/// - Multiple `system` / `developer` messages concatenated into `systemInstruction`
-/// - Multimodal `image_url` (base64 data URI and `gs://` / `https://` URLs)
-/// - `thoughtSignature` re-injection for single and parallel `tool_calls`
-/// - Consecutive `user` / `model` turn merging & leading `model` turn stripping
-/// - OpenAI `tools` JSON Schema sanitization -> Vertex AI `functionDeclarations`
-/// - OpenAI `tool_choice` -> Vertex AI `toolConfig.functionCallingConfig`
-/// - `reasoning_effort`, `temperature`, `top_p`, `max_tokens`/`max_completion_tokens`, `stop`, `response_format`
 pub fn build_vertex_request_from_openai(
     openai_payload: &Value,
     cache: &ThoughtSignatureCache,
@@ -467,11 +482,10 @@ pub fn build_vertex_request_from_openai(
     });
 
     if let Some(sys) = system_instruction {
-        body["systemInstruction"] =
-            serde_json::to_value(sys).map_err(|e| format!("Failed to serialize systemInstruction: {e}"))?;
+        body["systemInstruction"] = serde_json::to_value(sys)
+            .map_err(|e| format!("Failed to serialize systemInstruction: {e}"))?;
     }
 
-    // Generation config
     let mut gen_cfg = Map::new();
     if let Some(temp) = openai_payload.get("temperature").and_then(Value::as_f64) {
         gen_cfg.insert("temperature".to_string(), json!(temp));
@@ -539,7 +553,6 @@ pub fn build_vertex_request_from_openai(
         body["generationConfig"] = Value::Object(gen_cfg);
     }
 
-    // Tools -> functionDeclarations
     if let Some(tools) = openai_payload.get("tools").and_then(Value::as_array) {
         let mut declarations: Vec<Value> = Vec::new();
         for tool in tools {
@@ -575,7 +588,6 @@ pub fn build_vertex_request_from_openai(
         }
     }
 
-    // tool_choice -> toolConfig.functionCallingConfig
     if let Some(tc) = openai_payload.get("tool_choice") {
         if let Some(fc_cfg) = translate_tool_choice(tc) {
             body["toolConfig"] = json!({ "functionCallingConfig": fc_cfg });
@@ -607,9 +619,6 @@ fn translate_tool_choice(tool_choice: &Value) -> Option<Value> {
     None
 }
 
-/// Converts OpenAI `messages` array into Vertex AI `(systemInstruction, contents)`,
-/// re-attaching cached `thoughtSignature` values onto assistant `functionCall` parts,
-/// merging consecutive same-role turns, and ensuring the conversation starts with `user`.
 pub fn build_vertex_contents_from_openai(
     openai_messages: &[Value],
     cache: &ThoughtSignatureCache,
@@ -671,12 +680,13 @@ pub fn build_vertex_contents_from_openai(
                             id_to_name.insert(call_id.to_string(), name.clone());
                         }
 
-                        // Prefer any client-preserved signature on the tool_call, then cache,
-                        // falling back to Vertex AI's official validator bypass on idx == 0.
                         let inline_sig = tc
                             .get("extra_content")
                             .and_then(|e| e.get("google"))
-                            .and_then(|g| g.get("thought_signature").or_else(|| g.get("thoughtSignature")))
+                            .and_then(|g| {
+                                g.get("thought_signature")
+                                    .or_else(|| g.get("thoughtSignature"))
+                            })
                             .or_else(|| tc.get("thought_signature"))
                             .or_else(|| tc.get("thoughtSignature"))
                             .and_then(Value::as_str)
@@ -715,11 +725,14 @@ pub fn build_vertex_contents_from_openai(
                 let fn_name = id_to_name
                     .get(call_id)
                     .cloned()
-                    .or_else(|| msg.get("name").and_then(Value::as_str).map(ToString::to_string))
+                    .or_else(|| {
+                        msg.get("name")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
                     .unwrap_or_else(|| "unknown_tool".to_string());
                 let output_str = extract_text_content(msg.get("content")).unwrap_or_default();
 
-                // Vertex AI strictly requires `functionResponse.response` to be a JSON object.
                 let response_obj = serde_json::from_str::<Value>(&output_str)
                     .ok()
                     .filter(|v| v.is_object())
@@ -740,7 +753,6 @@ pub fn build_vertex_contents_from_openai(
         }
     }
 
-    // Vertex AI requires the first turn in `contents` to have role `"user"`.
     while contents.first().is_some_and(|c| c.role != "user") {
         contents.remove(0);
     }
@@ -759,6 +771,305 @@ pub fn build_vertex_contents_from_openai(
 
     (system_instruction, contents)
 }
+
+// ============================================================================
+// 3. Anthropic `/v1/messages` <-> Vertex AI Translation (for Claude Code, etc.)
+// ============================================================================
+
+/// Convert an Anthropic `/v1/messages` request into a Vertex AI request body,
+/// preserving `thoughtSignature` across `tool_use` / `tool_result` blocks.
+pub fn build_vertex_request_from_anthropic(
+    anthropic_payload: &Value,
+    cache: &ThoughtSignatureCache,
+) -> Result<Value, String> {
+    let messages = anthropic_payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Missing or invalid `messages` array in Anthropic request.".to_string())?;
+
+    let mut contents: Vec<VertexContent> = Vec::new();
+    let mut id_to_name = HashMap::<String, String>::new();
+
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        let vertex_role = if role == "assistant" { "model" } else { "user" };
+        let content = msg.get("content");
+
+        let mut parts: Vec<VertexPart> = Vec::new();
+        let mut tool_use_idx = 0usize;
+
+        match content {
+            Some(Value::String(s)) if !s.is_empty() => {
+                parts.push(VertexPart {
+                    text: Some(s.clone()),
+                    ..Default::default()
+                });
+            }
+            Some(Value::Array(blocks)) => {
+                for block in blocks {
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    match btype {
+                        "text" => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    parts.push(VertexPart {
+                                        text: Some(t.to_string()),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                        "image" => {
+                            if let Some(src) = block.get("source") {
+                                if src.get("type").and_then(Value::as_str) == Some("base64") {
+                                    if let (Some(mime), Some(data)) = (
+                                        src.get("media_type").and_then(Value::as_str),
+                                        src.get("data").and_then(Value::as_str),
+                                    ) {
+                                        parts.push(VertexPart {
+                                            inline_data: Some(VertexInlineData {
+                                                mime_type: mime.to_string(),
+                                                data: data.to_string(),
+                                            }),
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        "tool_use" => {
+                            let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown_tool")
+                                .to_string();
+                            let args = block
+                                .get("input")
+                                .cloned()
+                                .filter(|v| v.is_object())
+                                .unwrap_or_else(|| json!({}));
+
+                            if !id.is_empty() {
+                                id_to_name.insert(id.to_string(), name.clone());
+                            }
+
+                            let thought_signature = if tool_use_idx == 0 {
+                                Some(cache.get_or_fallback(id))
+                            } else {
+                                cache.get(id)
+                            };
+                            tool_use_idx += 1;
+
+                            parts.push(VertexPart {
+                                thought_signature,
+                                function_call: Some(VertexFunctionCall { name, args }),
+                                ..Default::default()
+                            });
+                        }
+                        "tool_result" => {
+                            let id = block
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let fn_name = id_to_name
+                                .get(id)
+                                .cloned()
+                                .unwrap_or_else(|| "unknown_tool".to_string());
+                            let output_str = extract_text_content(block.get("content"))
+                                .unwrap_or_default();
+                            let response_obj = serde_json::from_str::<Value>(&output_str)
+                                .ok()
+                                .filter(|v| v.is_object())
+                                .unwrap_or_else(|| json!({ "result": output_str }));
+
+                            parts.push(VertexPart {
+                                function_response: Some(VertexFunctionResponse {
+                                    name: fn_name,
+                                    response: response_obj,
+                                }),
+                                ..Default::default()
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !parts.is_empty() {
+            push_merged_turn(&mut contents, vertex_role, parts);
+        }
+    }
+
+    while contents.first().is_some_and(|c| c.role != "user") {
+        contents.remove(0);
+    }
+    if contents.is_empty() {
+        return Err("Anthropic request produced no valid turns.".to_string());
+    }
+
+    let mut body = json!({ "contents": contents });
+
+    if let Some(sys_text) = extract_text_content(anthropic_payload.get("system")) {
+        if !sys_text.trim().is_empty() {
+            body["systemInstruction"] = json!({
+                "role": "user",
+                "parts": [{ "text": sys_text }]
+            });
+        }
+    }
+
+    let mut gen_cfg = Map::new();
+    if let Some(max_tok) = anthropic_payload.get("max_tokens").and_then(Value::as_u64) {
+        gen_cfg.insert("maxOutputTokens".to_string(), json!(max_tok));
+    }
+    if let Some(temp) = anthropic_payload.get("temperature").and_then(Value::as_f64) {
+        gen_cfg.insert("temperature".to_string(), json!(temp));
+    }
+    if let Some(top_p) = anthropic_payload.get("top_p").and_then(Value::as_f64) {
+        gen_cfg.insert("topP".to_string(), json!(top_p));
+    }
+    if let Some(stops) = anthropic_payload
+        .get("stop_sequences")
+        .and_then(Value::as_array)
+    {
+        let list: Vec<String> = stops
+            .iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
+        if !list.is_empty() {
+            gen_cfg.insert("stopSequences".to_string(), json!(list));
+        }
+    }
+    if !gen_cfg.is_empty() {
+        body["generationConfig"] = Value::Object(gen_cfg);
+    }
+
+    if let Some(tools) = anthropic_payload.get("tools").and_then(Value::as_array) {
+        let mut declarations = Vec::new();
+        for tool in tools {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut decl = Map::new();
+            decl.insert("name".to_string(), json!(name));
+            if let Some(desc) = tool.get("description").and_then(Value::as_str) {
+                if !desc.is_empty() {
+                    decl.insert("description".to_string(), json!(desc));
+                }
+            }
+            if let Some(schema) = tool.get("input_schema") {
+                if !schema.is_null() {
+                    let clean = sanitize_vertex_schema(schema);
+                    if clean.is_object() {
+                        decl.insert("parameters".to_string(), clean);
+                    }
+                }
+            }
+            declarations.push(Value::Object(decl));
+        }
+        if !declarations.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": declarations }]);
+        }
+    }
+
+    Ok(body)
+}
+
+/// Convert a Vertex AI `:generateContent` JSON response into an Anthropic `/v1/messages` response.
+pub fn translate_vertex_json_to_anthropic(
+    payload: &Value,
+    model: &str,
+    cache: &ThoughtSignatureCache,
+) -> (Value, Option<UsageMetadata>) {
+    let usage = extract_vertex_usage(payload);
+    let candidate = payload.get("candidates").and_then(|c| c.get(0));
+    let parts: Vec<VertexPart> = candidate
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| serde_json::from_value(p.clone()).ok())
+        .unwrap_or_default();
+
+    let mut content_blocks: Vec<Value> = Vec::new();
+    let mut had_tool_use = false;
+    let mut carried_signature: Option<String> = None;
+
+    for part in parts {
+        if part.thought.unwrap_or(false) {
+            if let Some(sig) = part.thought_signature.filter(|s| !s.is_empty()) {
+                carried_signature = Some(sig);
+            }
+            continue;
+        }
+        if let Some(text) = part.text {
+            if !text.is_empty() {
+                content_blocks.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        if let Some(fc) = part.function_call {
+            had_tool_use = true;
+            let tool_id = format!("toolu_{}", Uuid::new_v4().simple());
+            let sig = part
+                .thought_signature
+                .filter(|s| !s.is_empty())
+                .or_else(|| carried_signature.take());
+            if let Some(sig) = sig {
+                cache.insert(tool_id.clone(), sig);
+            }
+            let input_obj = if fc.args.is_object() { fc.args } else { json!({}) };
+            content_blocks.push(json!({
+                "type": "tool_use",
+                "id": tool_id,
+                "name": fc.name,
+                "input": input_obj
+            }));
+        }
+    }
+
+    if content_blocks.is_empty() {
+        content_blocks.push(json!({ "type": "text", "text": "" }));
+    }
+
+    let raw_finish = candidate
+        .and_then(|c| c.get("finishReason"))
+        .and_then(Value::as_str)
+        .unwrap_or("STOP");
+    let stop_reason = if had_tool_use {
+        "tool_use"
+    } else if raw_finish == "MAX_TOKENS" {
+        "max_tokens"
+    } else {
+        "end_turn"
+    };
+
+    let input_tokens = usage.as_ref().and_then(|u| u.prompt_tokens).unwrap_or(0);
+    let output_tokens = usage
+        .as_ref()
+        .map(|u| u.output_tokens.unwrap_or(0) + u.reasoning_tokens.unwrap_or(0))
+        .unwrap_or(0);
+
+    let response = json!({
+        "id": format!("msg_{}", Uuid::new_v4().simple()),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content_blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens
+        }
+    });
+
+    (response, usage)
+}
+
+// ============================================================================
+// Helpers & Recursive JSON Schema Sanitizer
+// ============================================================================
 
 fn push_merged_turn(contents: &mut Vec<VertexContent>, role: &str, mut parts: Vec<VertexPart>) {
     if let Some(last) = contents.last_mut() {
@@ -866,18 +1177,11 @@ fn parse_data_uri(uri: &str) -> Option<(String, String)> {
     Some((mime.to_string(), data.to_string()))
 }
 
-// ============================================================================
-// 3. JSON SCHEMA SANITIZER: OpenAI / MCP Tool Schemas -> Vertex AI OpenAPI 3.0
-// ============================================================================
-
-/// Recursively strips JSON Schema keywords that Vertex AI rejects with HTTP 400
-/// (`$schema`, `additionalProperties`, `default`, `const`, array `type: ["string","null"]`, etc.).
 pub fn sanitize_vertex_schema(schema: &Value) -> Value {
     let Some(obj) = schema.as_object() else {
         return schema.clone();
     };
 
-    // Handle `anyOf` / `oneOf` nullable union patterns like `[{"type": "string"}, {"type": "null"}]`
     for union_key in ["anyOf", "oneOf"] {
         if let Some(variants) = obj.get(union_key).and_then(Value::as_array) {
             let non_null: Vec<&Value> = variants
@@ -986,7 +1290,6 @@ pub fn sanitize_vertex_schema(schema: &Value) -> Value {
         }
     }
 
-    // If `const` was present on the original schema, represent it as a 1-element `enum`
     if let Some(const_val) = obj.get("const") {
         out.insert("enum".to_string(), Value::Array(vec![const_val.clone()]));
         if !out.contains_key("type") && const_val.is_string() {

@@ -3,6 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default, Clone)]
 pub struct UsageTotals {
@@ -18,6 +19,13 @@ pub struct UsageTotals {
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl Storage {
@@ -49,9 +57,16 @@ impl Storage {
                 cost_usd REAL,
                 cost_inr REAL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS thought_signatures (
+                tool_call_id TEXT PRIMARY KEY,
+                signature TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_thought_signatures_created
+                ON thought_signatures(created_at);",
         )
-        .context("Could not initialize local usage database")?;
+        .context("Could not initialize local database")?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -123,5 +138,50 @@ impl Storage {
             .map_err(|_| anyhow!("database lock poisoned"))?;
         conn.execute("DELETE FROM usage_records", [])?;
         Ok(())
+    }
+
+    pub fn upsert_thought_signature(&self, tool_call_id: &str, signature: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("database lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO thought_signatures(tool_call_id, signature, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(tool_call_id) DO UPDATE SET
+                signature = excluded.signature,
+                created_at = excluded.created_at",
+            params![tool_call_id, signature, now_unix_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_recent_thought_signatures(
+        &self,
+        max_age_secs: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("database lock poisoned"))?;
+        let cutoff = now_unix_secs().saturating_sub(max_age_secs);
+        let _ = conn.execute(
+            "DELETE FROM thought_signatures WHERE created_at < ?1",
+            params![cutoff],
+        );
+        let mut stmt = conn.prepare(
+            "SELECT tool_call_id, signature FROM thought_signatures
+             WHERE created_at >= ?1
+             ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![cutoff, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }

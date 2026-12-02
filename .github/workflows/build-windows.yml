@@ -7,6 +7,9 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -50,5 +53,18 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: NEON-GATEWAY-Windows-App
-          path: NEON-GATEWAY-Windows-x64.zip
+          path: |
+            target/release/neon-gateway.exe
+            NEON-GATEWAY-Windows-x64.zip
           if-no-files-found: error
+
+      - name: Publish direct download to GitHub Releases
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: NEON GATEWAY (Latest Windows App)
+          make_latest: true
+          files: |
+            target/release/neon-gateway.exe
+            NEON-GATEWAY-Windows-x64.zip

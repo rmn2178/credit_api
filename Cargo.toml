@@ -1,8 +1,8 @@
 [package]
 name = "neon-gateway"
-version = "1.2.0"
+version = "1.4.0"
 edition = "2021"
-description = "Ultra-low-latency standalone desktop app that converts Google Cloud Vertex AI into a local OpenAI-compatible API endpoint with full thoughtSignature tool-call support for any IDE"
+description = "Ultra-low-latency standalone desktop app with built-in Google Cloud auth terminal that converts Vertex AI into local OpenAI & Anthropic API endpoints for any IDE"
 license = "MIT"
 
 [lib]
@@ -25,7 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time", "io-util"] }
 tokio-stream = "0.1"
 toml = "0.8"
 tower-http = { version = "0.5", features = ["cors"] }

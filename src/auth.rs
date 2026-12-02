@@ -2,8 +2,10 @@ use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
@@ -75,7 +77,7 @@ impl TokenProvider {
             }
 
             let mut interval = tokio::time::interval(PROACTIVE_REFRESH_INTERVAL);
-            interval.tick().await; // skip immediate first tick
+            interval.tick().await;
             loop {
                 interval.tick().await;
                 if let Err(err) = provider.refresh_token().await {
@@ -170,6 +172,81 @@ pub fn detect_adc_project_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Run a `gcloud` command with live streaming stdout/stderr into the in-app terminal.
+/// Never opens an external black console window on Windows (`CREATE_NO_WINDOW`).
+pub async fn run_gcloud_streaming(
+    args: Vec<String>,
+    line_tx: mpsc::UnboundedSender<String>,
+) -> Result<i32> {
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg("gcloud");
+            for arg in &args {
+                c.arg(arg);
+            }
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("gcloud");
+            for arg in &args {
+                c.arg(arg);
+            }
+            c
+        }
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .context("Could not start gcloud. Install Google Cloud CLI and ensure it is on PATH.")?;
+
+    let stdout_task = child.stdout.take().map(|out| {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+
+    let stderr_task = child.stderr.take().map(|err| {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+
+    let status = child
+        .wait()
+        .await
+        .context("Failed waiting for gcloud process")?;
+
+    if let Some(t) = stdout_task {
+        let _ = t.await;
+    }
+    if let Some(t) = stderr_task {
+        let _ = t.await;
+    }
+
+    Ok(status.code().unwrap_or(-1))
+}
+
 /// Fetch an access token using pure-Rust OAuth refresh when an `authorized_user` ADC file
 /// is available, falling back to the `gcloud` CLI otherwise.
 pub async fn fetch_access_token(http: &Client) -> Result<String> {
@@ -218,7 +295,7 @@ async fn exchange_refresh_token(
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         bail!(
-            "Google OAuth token refresh failed (HTTP {status}). Re-run `gcloud auth application-default login`. Details: {body}"
+            "Google OAuth token refresh failed (HTTP {status}). Use the Auth & Terminal tab to sign in again. Details: {body}"
         );
     }
 
@@ -245,19 +322,19 @@ async fn fetch_access_token_via_gcloud() -> Result<String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .await
-        .context("Could not start gcloud. Run `gcloud auth application-default login` first.")?;
+        .context("Could not start gcloud. Install Google Cloud CLI and sign in via Auth & Terminal.")?;
 
     #[cfg(not(windows))]
     let output = Command::new("gcloud")
         .args(["auth", "application-default", "print-access-token"])
         .output()
         .await
-        .context("Could not start gcloud. Run `gcloud auth application-default login` first.")?;
+        .context("Could not start gcloud. Install Google Cloud CLI and sign in via Auth & Terminal.")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "Google ADC token retrieval failed. Run `gcloud auth application-default login`. Details: {}",
+            "Google ADC token retrieval failed. Sign in via the Auth & Terminal tab. Details: {}",
             stderr.trim()
         );
     }

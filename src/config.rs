@@ -2,6 +2,7 @@ use crate::auth::detect_adc_project_id;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -41,7 +42,9 @@ pub struct GoogleConfig {
     pub project_id: String,
     pub location: String,
     pub default_model: String,
+    pub fallback_model: String,
     pub extra_models: Vec<String>,
+    pub max_retries: u32,
 }
 
 impl Default for GoogleConfig {
@@ -56,7 +59,9 @@ impl Default for GoogleConfig {
             project_id: detected_project,
             location: "global".to_string(),
             default_model: "gemini-2.5-flash".to_string(),
+            fallback_model: String::new(),
             extra_models: vec!["gemini-2.5-pro".to_string()],
+            max_retries: 2,
         }
     }
 }
@@ -81,6 +86,12 @@ impl Default for ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ModelRate {
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CostConfig {
@@ -90,6 +101,8 @@ pub struct CostConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_per_million_usd: Option<f64>,
     pub usd_to_inr: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_rates: BTreeMap<String, ModelRate>,
 }
 
 impl Default for CostConfig {
@@ -99,6 +112,7 @@ impl Default for CostConfig {
             input_per_million_usd: None,
             output_per_million_usd: None,
             usd_to_inr: 85.0,
+            model_rates: BTreeMap::new(),
         }
     }
 }
