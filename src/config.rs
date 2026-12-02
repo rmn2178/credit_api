@@ -1,7 +1,7 @@
+use crate::auth::detect_adc_project_id;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -14,7 +14,7 @@ pub struct ConfigPaths {
 
 impl ConfigPaths {
     pub fn discover() -> Result<Self> {
-        let dirs = ProjectDirs::from("com", "neon-chat", "neon-chat")
+        let dirs = ProjectDirs::from("com", "neon-gateway", "neon-gateway")
             .context("Could not determine a user configuration directory")?;
         let config_dir = dirs.config_dir();
         let data_dir = dirs.data_dir();
@@ -22,51 +22,8 @@ impl ConfigPaths {
         fs::create_dir_all(data_dir).context("Could not create data directory")?;
         Ok(Self {
             config_file: config_dir.join("config.toml"),
-            database: data_dir.join("neon-chat.sqlite3"),
+            database: data_dir.join("usage.sqlite3"),
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    #[default]
-    Off,
-    Low,
-    Medium,
-    High,
-}
-
-impl ThinkingLevel {
-    pub fn as_api_str(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Low => Some("LOW"),
-            Self::Medium => Some("MEDIUM"),
-            Self::High => Some("HIGH"),
-        }
-    }
-
-    pub fn parse_level(input: &str) -> Option<Self> {
-        match input.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" => Some(Self::Off),
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for ThinkingLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let label = match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        };
-        f.write_str(label)
     }
 }
 
@@ -74,7 +31,6 @@ impl fmt::Display for ThinkingLevel {
 #[serde(default)]
 pub struct AppConfig {
     pub google: GoogleConfig,
-    pub generation: GenerationConfig,
     pub server: ServerConfig,
     pub cost: CostConfig,
 }
@@ -84,39 +40,23 @@ pub struct AppConfig {
 pub struct GoogleConfig {
     pub project_id: String,
     pub location: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    pub allowed_models: Vec<String>,
+    pub default_model: String,
+    pub extra_models: Vec<String>,
 }
 
 impl Default for GoogleConfig {
     fn default() -> Self {
+        let detected_project = std::env::var("GOOGLE_CLOUD_PROJECT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(detect_adc_project_id)
+            .unwrap_or_default();
+
         Self {
-            project_id: std::env::var("GOOGLE_CLOUD_PROJECT").unwrap_or_default(),
+            project_id: detected_project,
             location: "global".to_string(),
-            model_id: None,
-            allowed_models: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GenerationConfig {
-    pub max_output_tokens: u32,
-    pub temperature: f32,
-    pub thinking_level: ThinkingLevel,
-    pub system_instruction: String,
-}
-
-impl Default for GenerationConfig {
-    fn default() -> Self {
-        Self {
-            max_output_tokens: 4096,
-            temperature: 0.7,
-            thinking_level: ThinkingLevel::Off,
-            system_instruction: "You are a helpful coding assistant. Be accurate and concise."
-                .to_string(),
+            default_model: "gemini-2.5-flash".to_string(),
+            extra_models: vec!["gemini-2.5-pro".to_string()],
         }
     }
 }
@@ -127,6 +67,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub api_key: String,
+    pub auto_start: bool,
 }
 
 impl Default for ServerConfig {
@@ -134,7 +75,8 @@ impl Default for ServerConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 8787,
-            api_key: generate_local_api_key(),
+            api_key: generate_api_key(),
+            auto_start: true,
         }
     }
 }
@@ -148,7 +90,6 @@ pub struct CostConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_per_million_usd: Option<f64>,
     pub usd_to_inr: f64,
-    pub pricing_verified: bool,
 }
 
 impl Default for CostConfig {
@@ -158,12 +99,11 @@ impl Default for CostConfig {
             input_per_million_usd: None,
             output_per_million_usd: None,
             usd_to_inr: 85.0,
-            pricing_verified: false,
         }
     }
 }
 
-pub fn generate_local_api_key() -> String {
+pub fn generate_api_key() -> String {
     format!("nk-{}", Uuid::new_v4().simple())
 }
 
@@ -178,8 +118,19 @@ impl AppConfig {
             .with_context(|| format!("Could not read {}", paths.config_file.display()))?;
         let mut config: Self = toml::from_str(&content)
             .with_context(|| format!("Could not parse {}", paths.config_file.display()))?;
+
+        let mut dirty = false;
         if config.server.api_key.trim().is_empty() {
-            config.server.api_key = generate_local_api_key();
+            config.server.api_key = generate_api_key();
+            dirty = true;
+        }
+        if config.google.project_id.trim().is_empty() {
+            if let Some(detected) = detect_adc_project_id() {
+                config.google.project_id = detected;
+                dirty = true;
+            }
+        }
+        if dirty {
             config.save(&paths.config_file)?;
         }
         Ok(config)

@@ -1,0 +1,54 @@
+name: Build Windows Desktop App
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-build-windows:
+    name: Check, Test & Build Windows App (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo check
+        run: cargo check --all-targets
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test
+
+      - name: Build Windows desktop app
+        run: cargo build --release
+
+      - name: Package portable Windows app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/neon-gateway.exe dist/
+          Copy-Item README.md, LICENSE dist/
+          Compress-Archive -Path dist/* -DestinationPath NEON-GATEWAY-Windows-x64.zip -Force
+
+      - name: Upload Windows App artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEON-GATEWAY-Windows-App
+          path: NEON-GATEWAY-Windows-x64.zip
+          if-no-files-found: error

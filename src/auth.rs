@@ -1,17 +1,32 @@
 use anyhow::{bail, Context, Result};
+use reqwest::Client;
+use serde::Deserialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::RwLock;
 
-/// Access tokens from Google Cloud ADC are valid for 60 minutes.
-/// Refresh proactively after 50 minutes to avoid mid-stream expirations.
+/// Google OAuth access tokens live for 60 minutes; refresh after 50 minutes.
 const TOKEN_TTL: Duration = Duration::from_secs(50 * 60);
 
-/// Windows process creation flag (`CREATE_NO_WINDOW`) to prevent flashing a console
-/// window when invoking `gcloud` from the Windows GUI app.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Deserialize)]
+struct AuthorizedUserAdc {
+    #[serde(rename = "type")]
+    cred_type: String,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    refresh_token: Option<String>,
+    quota_project_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+}
 
 #[derive(Debug, Clone)]
 struct CachedToken {
@@ -20,18 +35,22 @@ struct CachedToken {
 }
 
 /// Thread-safe, in-memory cache for Google Cloud ADC OAuth access tokens.
-/// Tokens are never logged or written to disk.
-#[derive(Debug, Clone, Default)]
+/// Reads `application_default_credentials.json` directly in pure Rust (fast, zero console flash)
+/// and falls back to `gcloud auth application-default print-access-token` if needed.
+#[derive(Debug, Clone)]
 pub struct TokenProvider {
+    http: Client,
     cache: Arc<RwLock<Option<CachedToken>>>,
 }
 
 impl TokenProvider {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(http: Client) -> Self {
+        Self {
+            http,
+            cache: Arc::new(RwLock::new(None)),
+        }
     }
 
-    /// Return a cached token if still fresh, otherwise fetch a new one from gcloud ADC.
     pub async fn get_token(&self) -> Result<String> {
         {
             let guard = self.cache.read().await;
@@ -49,7 +68,7 @@ impl TokenProvider {
             }
         }
 
-        let fresh = get_access_token().await?;
+        let fresh = fetch_access_token(&self.http).await?;
         *guard = Some(CachedToken {
             value: fresh.clone(),
             fetched_at: Instant::now(),
@@ -57,10 +76,9 @@ impl TokenProvider {
         Ok(fresh)
     }
 
-    /// Invalidate any cached token and fetch a fresh one from gcloud ADC.
     pub async fn refresh_token(&self) -> Result<String> {
         let mut guard = self.cache.write().await;
-        let fresh = get_access_token().await?;
+        let fresh = fetch_access_token(&self.http).await?;
         *guard = Some(CachedToken {
             value: fresh.clone(),
             fetched_at: Instant::now(),
@@ -69,9 +87,116 @@ impl TokenProvider {
     }
 }
 
-/// Obtain a short-lived OAuth access token from local Google ADC via gcloud.
-/// The token is returned only to the caller and must never be logged or persisted.
-pub async fn get_access_token() -> Result<String> {
+/// Locate the standard Google Cloud Application Default Credentials JSON file.
+pub fn find_adc_file() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+        let path = PathBuf::from(custom);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let path = PathBuf::from(appdata)
+                .join("gcloud")
+                .join("application_default_credentials.json");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let path = PathBuf::from(home)
+                .join(".config")
+                .join("gcloud")
+                .join("application_default_credentials.json");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    None
+}
+
+/// Auto-detect the linked `quota_project_id` from the local ADC file, if present.
+pub fn detect_adc_project_id() -> Option<String> {
+    let path = find_adc_file()?;
+    let content = std::fs::read_to_string(path).ok()?;
+    let adc: AuthorizedUserAdc = serde_json::from_str(&content).ok()?;
+    adc.quota_project_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Fetch an access token using pure-Rust OAuth refresh when an `authorized_user` ADC file
+/// is available, falling back to the `gcloud` CLI otherwise.
+pub async fn fetch_access_token(http: &Client) -> Result<String> {
+    if let Some(adc_path) = find_adc_file() {
+        if let Ok(content) = std::fs::read_to_string(&adc_path) {
+            if let Ok(adc) = serde_json::from_str::<AuthorizedUserAdc>(&content) {
+                if adc.cred_type == "authorized_user" {
+                    if let (Some(client_id), Some(client_secret), Some(refresh_token)) =
+                        (adc.client_id, adc.client_secret, adc.refresh_token)
+                    {
+                        return exchange_refresh_token(
+                            http,
+                            &client_id,
+                            &client_secret,
+                            &refresh_token,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    fetch_access_token_via_gcloud().await
+}
+
+async fn exchange_refresh_token(
+    http: &Client,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<String> {
+    let resp = http
+        .post("https://oauth2.googleapis.com/token")
+        .form(&[
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("refresh_token", refresh_token),
+            ("grant_type", "refresh_token"),
+        ])
+        .send()
+        .await
+        .context("Could not reach oauth2.googleapis.com to refresh ADC token")?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!(
+            "Google OAuth token refresh failed (HTTP {status}). Re-run `gcloud auth application-default login`. Details: {body}"
+        );
+    }
+
+    let parsed: TokenResponse = resp
+        .json()
+        .await
+        .context("Invalid JSON returned from Google OAuth token endpoint")?;
+    if parsed.access_token.trim().is_empty() {
+        bail!("Google OAuth returned an empty access token.");
+    }
+    Ok(parsed.access_token)
+}
+
+async fn fetch_access_token_via_gcloud() -> Result<String> {
     #[cfg(windows)]
     let output = Command::new("cmd")
         .args([
@@ -84,14 +209,14 @@ pub async fn get_access_token() -> Result<String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .await
-        .context("Could not start gcloud. Install Google Cloud CLI and ensure it is on PATH.")?;
+        .context("Could not start gcloud. Run `gcloud auth application-default login` first.")?;
 
     #[cfg(not(windows))]
     let output = Command::new("gcloud")
         .args(["auth", "application-default", "print-access-token"])
         .output()
         .await
-        .context("Could not start gcloud. Install Google Cloud CLI and ensure it is on PATH.")?;
+        .context("Could not start gcloud. Run `gcloud auth application-default login` first.")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -103,14 +228,14 @@ pub async fn get_access_token() -> Result<String> {
 
     let token = String::from_utf8(output.stdout)
         .context("gcloud returned a non-UTF-8 token response")?
+        .lines()
+        .last()
+        .unwrap_or("")
         .trim()
         .to_string();
 
     if token.is_empty() {
-        bail!(
-            "gcloud returned an empty access token. Run `gcloud auth application-default login`."
-        );
+        bail!("gcloud returned an empty access token.");
     }
-
     Ok(token)
 }

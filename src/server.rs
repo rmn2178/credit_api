@@ -1,6 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,10 +16,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::CorsLayer;
 
 use crate::auth::TokenProvider;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, GoogleConfig};
 use crate::storage::Storage;
 use crate::usage::{self, UsageMetadata};
-use crate::vertex::{build_http_client, build_openai_endpoint, normalize_openai_model};
 
 pub struct ServerState {
     pub config: AppConfig,
@@ -37,62 +36,124 @@ impl ServerState {
     }
 }
 
+pub fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(240))
+        .user_agent(concat!("neon-gateway/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("Could not create HTTP client")
+}
+
+pub fn validate_project_id(project_id: &str) -> Result<()> {
+    let valid = (6..=30).contains(&project_id.len())
+        && project_id.as_bytes()[0].is_ascii_lowercase()
+        && project_id
+            .as_bytes()
+            .last()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && project_id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    if !valid {
+        bail!(
+            "Invalid Google Cloud project ID: expected 6-30 lowercase letters, digits, or hyphens starting with a letter."
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_location(location: &str) -> Result<()> {
+    if location.is_empty()
+        || !location
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    {
+        bail!("Invalid location. Use `global` or a Vertex AI region such as `us-central1`.");
+    }
+    Ok(())
+}
+
+pub fn validate_model_id(model_id: &str) -> Result<()> {
+    if model_id.is_empty()
+        || model_id.len() > 128
+        || !model_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'@'))
+    {
+        bail!("Invalid model ID syntax. Enter the exact Vertex AI publisher model ID.");
+    }
+    Ok(())
+}
+
+/// Build the Vertex AI native OpenAI-compatible Chat Completions endpoint.
+pub fn build_openai_endpoint(config: &GoogleConfig) -> Result<String> {
+    validate_project_id(&config.project_id)?;
+    validate_location(&config.location)?;
+
+    let host = if config.location == "global" {
+        "https://aiplatform.googleapis.com".to_string()
+    } else {
+        format!("https://{}-aiplatform.googleapis.com", config.location)
+    };
+    Ok(format!(
+        "{host}/v1/projects/{}/locations/{}/endpoints/openapi/chat/completions",
+        config.project_id, config.location
+    ))
+}
+
+/// Normalize an OpenAI `model` field into Vertex AI's `{publisher}/{model}` form.
+pub fn normalize_openai_model(requested: &str, default_model: &str) -> Result<String> {
+    let trimmed = requested.trim();
+    let target = if trimmed.is_empty() {
+        default_model.trim()
+    } else {
+        trimmed
+    };
+    if target.is_empty() {
+        bail!("No model ID specified in request or settings.");
+    }
+
+    if let Some((publisher, model)) = target.split_once('/') {
+        if publisher.is_empty()
+            || !publisher
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            bail!("Invalid model publisher prefix: {publisher}");
+        }
+        validate_model_id(model)?;
+        Ok(format!("{publisher}/{model}"))
+    } else {
+        validate_model_id(target)?;
+        Ok(format!("google/{target}"))
+    }
+}
+
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
+        .route("/v1/models/:model_id", get(model_detail_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
-pub async fn run_server(
-    config: AppConfig,
-    storage: Storage,
-    host_override: Option<String>,
-    port_override: Option<u16>,
-) -> Result<()> {
-    let endpoint = build_openai_endpoint(&config.google)?;
-    let host = host_override.clone().unwrap_or_else(|| config.server.host.clone());
-    let port = port_override.unwrap_or(config.server.port);
-    let bind_addr = format!("{host}:{port}");
-    let default_model = config.google.model_id.as_deref().unwrap_or("<not set>");
-
-    println!("NEON CHAT OpenAI-compatible API gateway running");
-    println!("  Base URL:   http://{bind_addr}/v1");
-    println!("  API Key:    {}", config.server.api_key);
-    println!("  Model:      {default_model}");
-    println!("  Upstream:   {endpoint}");
-    println!("  Health:     http://{bind_addr}/health");
-    println!("\nPress Ctrl-C to stop.");
-
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        println!("\nShutting down NEON CHAT API gateway...");
-        let _ = tx.send(());
-    });
-
-    run_server_with_shutdown(config, storage, host_override, port_override, rx, None).await
-}
-
 pub async fn run_server_with_shutdown(
     config: AppConfig,
     storage: Storage,
-    host_override: Option<String>,
-    port_override: Option<u16>,
     shutdown_rx: oneshot::Receiver<()>,
     log_tx: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<()> {
     let _ = build_openai_endpoint(&config.google)?;
-    let host = host_override.unwrap_or_else(|| config.server.host.clone());
-    let port = port_override.unwrap_or(config.server.port);
-    let bind_addr = format!("{host}:{port}");
+    let bind_addr = format!("{}:{}", config.server.host, config.server.port);
+    let http = build_http_client()?;
+    let tokens = TokenProvider::new(http.clone());
 
     let state = Arc::new(ServerState {
         config,
-        http: build_http_client()?,
-        tokens: TokenProvider::new(),
+        http,
+        tokens,
         storage,
         log_tx: log_tx.clone(),
     });
@@ -116,7 +177,6 @@ pub async fn run_server_with_shutdown(
     if let Some(tx) = &log_tx {
         let _ = tx.send("Gateway stopped.".to_string());
     }
-
     Ok(())
 }
 
@@ -155,14 +215,27 @@ fn openai_error(status: StatusCode, message: impl Into<String>, err_type: &str) 
         .into_response()
 }
 
+fn configured_models(config: &GoogleConfig) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    if !config.default_model.trim().is_empty() {
+        set.insert(config.default_model.trim().to_string());
+    }
+    for m in &config.extra_models {
+        if !m.trim().is_empty() {
+            set.insert(m.trim().to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
 async fn health_handler(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
-        "service": "neon-chat",
+        "service": "neon-gateway",
         "version": env!("CARGO_PKG_VERSION"),
         "project_id": state.config.google.project_id,
         "location": state.config.google.location,
-        "default_model": state.config.google.model_id
+        "default_model": state.config.google.default_model
     }))
 }
 
@@ -176,19 +249,7 @@ async fn models_handler(State(state): State<Arc<ServerState>>, headers: HeaderMa
         );
     }
 
-    let mut models = BTreeSet::new();
-    if let Some(model) = state.config.google.model_id.as_deref() {
-        if !model.trim().is_empty() {
-            models.insert(model.trim().to_string());
-        }
-    }
-    for model in &state.config.google.allowed_models {
-        if !model.trim().is_empty() {
-            models.insert(model.trim().to_string());
-        }
-    }
-
-    let data: Vec<Value> = models
+    let data: Vec<Value> = configured_models(&state.config.google)
         .into_iter()
         .map(|id| {
             json!({
@@ -204,6 +265,28 @@ async fn models_handler(State(state): State<Arc<ServerState>>, headers: HeaderMa
     Json(json!({
         "object": "list",
         "data": data
+    }))
+    .into_response()
+}
+
+async fn model_detail_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(model_id): Path<String>,
+) -> Response {
+    if !verify_api_key(&headers, &state.config.server.api_key) {
+        return openai_error(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing API key.",
+            "authentication_error",
+        );
+    }
+
+    Json(json!({
+        "id": model_id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "google-vertex-ai"
     }))
     .into_response()
 }
@@ -234,22 +317,22 @@ async fn chat_completions_handler(
         }
     };
 
-    let default_model = state.config.google.model_id.as_deref().unwrap_or_default();
     let requested_model = payload
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let normalized_model = match normalize_openai_model(requested_model, default_model) {
-        Ok(model) => model,
-        Err(err) => {
-            state.log(format!("Bad model in request: {err}"));
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                err.to_string(),
-                "invalid_request_error",
-            );
-        }
-    };
+    let normalized_model =
+        match normalize_openai_model(requested_model, &state.config.google.default_model) {
+            Ok(model) => model,
+            Err(err) => {
+                state.log(format!("Invalid model in request: {err}"));
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    err.to_string(),
+                    "invalid_request_error",
+                );
+            }
+        };
 
     let is_stream = payload
         .get("stream")
@@ -293,6 +376,13 @@ async fn chat_completions_handler(
             .text()
             .await
             .unwrap_or_else(|_| "Could not read upstream error body".to_string());
+
+        if error_text.contains("automated queries") || error_text.contains("/sorry/") {
+            let friendly = "Google's network edge blocked this IP (automated queries / sorry page). Disable any VPN/proxy or switch networks and retry.";
+            state.log(format!("Blocked by Google edge ({upstream_status}): {friendly}"));
+            return openai_error(StatusCode::TOO_MANY_REQUESTS, friendly, "network_blocked");
+        }
+
         state.log(format!(
             "POST /v1/chat/completions ({normalized_model}) -> {upstream_status}"
         ));
@@ -320,9 +410,7 @@ async fn chat_completions_handler(
         if let Ok(parsed) = serde_json::from_str::<Value>(&body_text) {
             if let Some(usage_meta) = extract_openai_usage(&parsed) {
                 let cost = usage::estimate_cost(&usage_meta, &state.config.cost);
-                let _ = state
-                    .storage
-                    .add_usage(&normalized_model, "api", &usage_meta, cost);
+                let _ = state.storage.add_usage(&normalized_model, &usage_meta, cost);
             }
             return (upstream_status, Json(parsed)).into_response();
         }
@@ -365,7 +453,7 @@ async fn chat_completions_handler(
 
         if let Some(usage_meta) = last_usage {
             let cost = usage::estimate_cost(&usage_meta, &cost_config);
-            let _ = storage.add_usage(&model_for_log, "api", &usage_meta, cost);
+            let _ = storage.add_usage(&model_for_log, &usage_meta, cost);
         }
     });
 
@@ -406,7 +494,7 @@ async fn send_vertex_openai_request(
         return Ok(response);
     }
 
-    anyhow::bail!("Vertex AI authentication failed after token refresh")
+    bail!("Vertex AI authentication failed after token refresh")
 }
 
 fn scan_sse_for_usage(line_buf: &mut Vec<u8>, chunk: &[u8], last_usage: &mut Option<UsageMetadata>) {
@@ -445,7 +533,7 @@ pub fn extract_openai_usage(value: &Value) -> Option<UsageMetadata> {
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
         .and_then(Value::as_u64);
-    let thoughts_tokens = usage
+    let reasoning_tokens = usage
         .get("completion_tokens_details")
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64);
@@ -459,6 +547,6 @@ pub fn extract_openai_usage(value: &Value) -> Option<UsageMetadata> {
         output_tokens,
         total_tokens,
         cached_content_tokens,
-        thoughts_tokens,
+        reasoning_tokens,
     })
 }

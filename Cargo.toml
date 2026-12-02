@@ -1,42 +1,33 @@
 [package]
-name = "neon-chat"
-version = "0.2.0"
+name = "neon-gateway"
+version = "1.0.0"
 edition = "2021"
-default-run = "neon-chat-app"
-description = "Windows desktop app, CLI, and OpenAI-compatible API gateway for Google Vertex AI Gemini models"
+description = "Standalone desktop app that converts Google Cloud Vertex AI into a local OpenAI-compatible API endpoint for any IDE"
 license = "MIT"
 
 [lib]
-name = "neon_chat"
+name = "neon_gateway"
 path = "src/lib.rs"
 
 [[bin]]
-name = "neon-chat-app"
-path = "src/bin/neon_chat_app.rs"
-
-[[bin]]
-name = "neon-chat"
+name = "neon-gateway"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
 axum = "0.7"
 bytes = "1.7"
-clap = { version = "4.5", features = ["derive"] }
-crossterm = { version = "0.28", features = ["event-stream"] }
 directories = "5.0"
 eframe = "0.29"
 futures-util = "0.3"
-ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time"] }
 tokio-stream = "0.1"
 toml = "0.8"
 tower-http = { version = "0.5", features = ["cors"] }
-urlencoding = "2.1"
 uuid = { version = "1.10", features = ["v4"] }
 
 [profile.release]
