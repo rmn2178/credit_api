@@ -1,4 +1,4 @@
-name: CI & Build App
+name: Build Windows App & CI
 
 on:
   push:
@@ -12,8 +12,8 @@ env:
 
 jobs:
   check:
-    name: Check, Clippy & Test
-    runs-on: ubuntu-latest
+    name: Check, Clippy & Test (Windows)
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,24 +35,10 @@ jobs:
       - name: Run test suite
         run: cargo test
 
-  build:
-    name: Build (${{ matrix.name }})
+  build-windows:
+    name: Build Windows App (.exe)
     needs: check
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-            bin: neon-chat
-          - name: windows-x86_64
-            os: windows-latest
-            bin: neon-chat.exe
-          - name: macos-aarch64
-            os: macos-latest
-            bin: neon-chat
-
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -63,12 +49,50 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build release binaries (GUI + CLI)
+        run: cargo build --release --bins
 
-      - name: Upload compiled app artifact
+      - name: Package portable Windows app folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/neon-chat-app.exe dist/
+          Copy-Item target/release/neon-chat.exe dist/
+          Copy-Item README.md, LICENSE, config.example.toml dist/
+          Compress-Archive -Path dist/* -DestinationPath NEON-CHAT-Windows-x64.zip -Force
+
+      - name: Upload Windows App artifact
         uses: actions/upload-artifact@v4
         with:
-          name: neon-chat-${{ matrix.name }}
-          path: target/release/${{ matrix.bin }}
+          name: NEON-CHAT-Windows-App
+          path: NEON-CHAT-Windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux App
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI dev libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --bins
+
+      - name: Upload Linux App artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEON-CHAT-Linux-x64
+          path: |
+            target/release/neon-chat-app
+            target/release/neon-chat
           if-no-files-found: error

@@ -2,12 +2,17 @@
 name = "neon-chat"
 version = "0.2.0"
 edition = "2021"
-description = "Local Rust TUI and OpenAI-compatible API gateway for Google Vertex AI Gemini models"
+default-run = "neon-chat-app"
+description = "Windows desktop app, CLI, and OpenAI-compatible API gateway for Google Vertex AI Gemini models"
 license = "MIT"
 
 [lib]
 name = "neon_chat"
 path = "src/lib.rs"
+
+[[bin]]
+name = "neon-chat-app"
+path = "src/bin/neon_chat_app.rs"
 
 [[bin]]
 name = "neon-chat"
@@ -20,6 +25,7 @@ bytes = "1.7"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 directories = "5.0"
+eframe = "0.29"
 futures-util = "0.3"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

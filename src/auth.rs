@@ -8,6 +8,11 @@ use tokio::sync::RwLock;
 /// Refresh proactively after 50 minutes to avoid mid-stream expirations.
 const TOKEN_TTL: Duration = Duration::from_secs(50 * 60);
 
+/// Windows process creation flag (`CREATE_NO_WINDOW`) to prevent flashing a console
+/// window when invoking `gcloud` from the Windows GUI app.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Debug, Clone)]
 struct CachedToken {
     value: String,
@@ -76,6 +81,7 @@ pub async fn get_access_token() -> Result<String> {
             "application-default",
             "print-access-token",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .await
         .context("Could not start gcloud. Install Google Cloud CLI and ensure it is on PATH.")?;

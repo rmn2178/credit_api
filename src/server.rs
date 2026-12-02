@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::CorsLayer;
 
@@ -26,6 +26,15 @@ pub struct ServerState {
     pub http: reqwest::Client,
     pub tokens: TokenProvider,
     pub storage: Storage,
+    pub log_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+impl ServerState {
+    fn log(&self, message: impl Into<String>) {
+        if let Some(tx) = &self.log_tx {
+            let _ = tx.send(message.into());
+        }
+    }
 }
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
@@ -44,23 +53,11 @@ pub async fn run_server(
     port_override: Option<u16>,
 ) -> Result<()> {
     let endpoint = build_openai_endpoint(&config.google)?;
-    let host = host_override.unwrap_or_else(|| config.server.host.clone());
+    let host = host_override.clone().unwrap_or_else(|| config.server.host.clone());
     let port = port_override.unwrap_or(config.server.port);
     let bind_addr = format!("{host}:{port}");
-
-    let state = Arc::new(ServerState {
-        config: config.clone(),
-        http: build_http_client()?,
-        tokens: TokenProvider::new(),
-        storage,
-    });
-
-    let app = build_router(state);
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .with_context(|| format!("Could not bind local API server to {bind_addr}"))?;
-
     let default_model = config.google.model_id.as_deref().unwrap_or("<not set>");
+
     println!("NEON CHAT OpenAI-compatible API gateway running");
     println!("  Base URL:   http://{bind_addr}/v1");
     println!("  API Key:    {}", config.server.api_key);
@@ -69,17 +66,58 @@ pub async fn run_server(
     println!("  Health:     http://{bind_addr}/health");
     println!("\nPress Ctrl-C to stop.");
 
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        println!("\nShutting down NEON CHAT API gateway...");
+        let _ = tx.send(());
+    });
+
+    run_server_with_shutdown(config, storage, host_override, port_override, rx, None).await
+}
+
+pub async fn run_server_with_shutdown(
+    config: AppConfig,
+    storage: Storage,
+    host_override: Option<String>,
+    port_override: Option<u16>,
+    shutdown_rx: oneshot::Receiver<()>,
+    log_tx: Option<mpsc::UnboundedSender<String>>,
+) -> Result<()> {
+    let _ = build_openai_endpoint(&config.google)?;
+    let host = host_override.unwrap_or_else(|| config.server.host.clone());
+    let port = port_override.unwrap_or(config.server.port);
+    let bind_addr = format!("{host}:{port}");
+
+    let state = Arc::new(ServerState {
+        config,
+        http: build_http_client()?,
+        tokens: TokenProvider::new(),
+        storage,
+        log_tx: log_tx.clone(),
+    });
+
+    let app = build_router(state);
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("Could not bind local API server to {bind_addr}"))?;
+
+    if let Some(tx) = &log_tx {
+        let _ = tx.send(format!("Gateway listening on http://{bind_addr}/v1"));
+    }
+
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
         .await
         .context("Local API server exited with an error")?;
 
-    Ok(())
-}
+    if let Some(tx) = &log_tx {
+        let _ = tx.send("Gateway stopped.".to_string());
+    }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    println!("\nShutting down NEON CHAT API gateway...");
+    Ok(())
 }
 
 pub fn verify_api_key(headers: &HeaderMap, expected_key: &str) -> bool {
@@ -130,6 +168,7 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> impl IntoRespo
 
 async fn models_handler(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
     if !verify_api_key(&headers, &state.config.server.api_key) {
+        state.log("GET /v1/models -> 401 Unauthorized");
         return openai_error(
             StatusCode::UNAUTHORIZED,
             "Invalid or missing API key. Pass Authorization: Bearer <api_key>.",
@@ -161,6 +200,7 @@ async fn models_handler(State(state): State<Arc<ServerState>>, headers: HeaderMa
         })
         .collect();
 
+    state.log(format!("GET /v1/models -> 200 OK ({} models)", data.len()));
     Json(json!({
         "object": "list",
         "data": data
@@ -174,6 +214,7 @@ async fn chat_completions_handler(
     Json(mut payload): Json<Value>,
 ) -> Response {
     if !verify_api_key(&headers, &state.config.server.api_key) {
+        state.log("POST /v1/chat/completions -> 401 Unauthorized");
         return openai_error(
             StatusCode::UNAUTHORIZED,
             "Invalid or missing API key. Pass Authorization: Bearer <api_key>.",
@@ -184,6 +225,7 @@ async fn chat_completions_handler(
     let endpoint = match build_openai_endpoint(&state.config.google) {
         Ok(url) => url,
         Err(err) => {
+            state.log(format!("Config error: {err}"));
             return openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Server configuration error: {err}"),
@@ -200,6 +242,7 @@ async fn chat_completions_handler(
     let normalized_model = match normalize_openai_model(requested_model, default_model) {
         Ok(model) => model,
         Err(err) => {
+            state.log(format!("Bad model in request: {err}"));
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 err.to_string(),
@@ -233,6 +276,7 @@ async fn chat_completions_handler(
     let upstream = match send_vertex_openai_request(&state, &endpoint, &payload).await {
         Ok(resp) => resp,
         Err(err) => {
+            state.log(format!("Upstream error ({normalized_model}): {err:#}"));
             return openai_error(
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to reach Vertex AI: {err:#}"),
@@ -249,11 +293,18 @@ async fn chat_completions_handler(
             .text()
             .await
             .unwrap_or_else(|_| "Could not read upstream error body".to_string());
+        state.log(format!(
+            "POST /v1/chat/completions ({normalized_model}) -> {upstream_status}"
+        ));
         if let Ok(parsed) = serde_json::from_str::<Value>(&error_text) {
             return (upstream_status, Json(parsed)).into_response();
         }
         return openai_error(upstream_status, error_text, "upstream_error");
     }
+
+    state.log(format!(
+        "POST /v1/chat/completions ({normalized_model}, stream={is_stream}) -> 200 OK"
+    ));
 
     if !is_stream {
         let body_text = match upstream.text().await {

@@ -1,4 +1,4 @@
-name: Release App Binaries
+name: Release Windows & Cross-Platform App
 
 on:
   push:
@@ -20,30 +20,32 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset_name: neon-chat-linux-x86_64
-            bin: neon-chat
-            archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset_name: neon-chat-windows-x86_64
-            bin: neon-chat.exe
+            asset_name: NEON-CHAT-windows-x86_64
+            gui_bin: neon-chat-app.exe
+            cli_bin: neon-chat.exe
             archive: zip
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_name: neon-chat-macos-aarch64
-            bin: neon-chat
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_name: NEON-CHAT-linux-x86_64
+            gui_bin: neon-chat-app
+            cli_bin: neon-chat
             archive: tar.gz
           - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_name: neon-chat-macos-x86_64
-            bin: neon-chat
+            target: aarch64-apple-darwin
+            asset_name: NEON-CHAT-macos-aarch64
+            gui_bin: neon-chat-app
+            cli_bin: neon-chat
             archive: tar.gz
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Linux GUI dev libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -53,26 +55,28 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package Unix archive
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
-          cp README.md LICENSE config.example.toml dist/
-          tar -czf ${{ matrix.asset_name }}.tar.gz -C dist .
+      - name: Build release binaries
+        run: cargo build --release --bins --target ${{ matrix.target }}
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.gui_bin }} dist/
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.cli_bin }} dist/
           Copy-Item README.md, LICENSE, config.example.toml dist/
-          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset_name }}.zip
+          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset_name }}.zip -Force
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.gui_bin }} dist/
+          cp target/${{ matrix.target }}/release/${{ matrix.cli_bin }} dist/
+          cp README.md LICENSE config.example.toml dist/
+          tar -czf ${{ matrix.asset_name }}.tar.gz -C dist .
 
       - name: Upload release archive
         uses: actions/upload-artifact@v4
