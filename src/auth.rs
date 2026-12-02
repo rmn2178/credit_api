@@ -5,10 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
+use tokio::task::JoinHandle;
 
-/// Google OAuth access tokens live for 60 minutes; refresh after 50 minutes.
+/// Google OAuth access tokens live for 60 minutes.
+/// Proactive background refresh runs every 45 minutes so requests never wait on OAuth.
 const TOKEN_TTL: Duration = Duration::from_secs(50 * 60);
+const PROACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -30,13 +33,13 @@ struct TokenResponse {
 
 #[derive(Debug, Clone)]
 struct CachedToken {
-    value: String,
+    value: Arc<String>,
     fetched_at: Instant,
 }
 
-/// Thread-safe, in-memory cache for Google Cloud ADC OAuth access tokens.
-/// Reads `application_default_credentials.json` directly in pure Rust (fast, zero console flash)
-/// and falls back to `gcloud auth application-default print-access-token` if needed.
+/// Zero-blocking OAuth token cache for Google Cloud ADC.
+/// Pre-warms on startup and refreshes proactively in the background every 45 minutes
+/// so IDE requests read an already-valid `Arc<String>` token in nanoseconds.
 #[derive(Debug, Clone)]
 pub struct TokenProvider {
     http: Client,
@@ -51,12 +54,45 @@ impl TokenProvider {
         }
     }
 
-    pub async fn get_token(&self) -> Result<String> {
+    /// Spawn a background task that pre-warms the token immediately and refreshes it every 45 minutes.
+    pub fn spawn_background_refresher(
+        &self,
+        log_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> JoinHandle<()> {
+        let provider = self.clone();
+        tokio::spawn(async move {
+            match provider.refresh_token().await {
+                Ok(_) => {
+                    if let Some(tx) = &log_tx {
+                        let _ = tx.send("OAuth token pre-warmed (0 ms auth overhead ready).".into());
+                    }
+                }
+                Err(err) => {
+                    if let Some(tx) = &log_tx {
+                        let _ = tx.send(format!("Initial token pre-warm failed: {err:#}"));
+                    }
+                }
+            }
+
+            let mut interval = tokio::time::interval(PROACTIVE_REFRESH_INTERVAL);
+            interval.tick().await; // skip immediate first tick
+            loop {
+                interval.tick().await;
+                if let Err(err) = provider.refresh_token().await {
+                    if let Some(tx) = &log_tx {
+                        let _ = tx.send(format!("Background token refresh failed: {err:#}"));
+                    }
+                }
+            }
+        })
+    }
+
+    pub async fn get_token(&self) -> Result<Arc<String>> {
         {
             let guard = self.cache.read().await;
             if let Some(cached) = guard.as_ref() {
                 if cached.fetched_at.elapsed() < TOKEN_TTL {
-                    return Ok(cached.value.clone());
+                    return Ok(Arc::clone(&cached.value));
                 }
             }
         }
@@ -64,23 +100,23 @@ impl TokenProvider {
         let mut guard = self.cache.write().await;
         if let Some(cached) = guard.as_ref() {
             if cached.fetched_at.elapsed() < TOKEN_TTL {
-                return Ok(cached.value.clone());
+                return Ok(Arc::clone(&cached.value));
             }
         }
 
-        let fresh = fetch_access_token(&self.http).await?;
+        let fresh = Arc::new(fetch_access_token(&self.http).await?);
         *guard = Some(CachedToken {
-            value: fresh.clone(),
+            value: Arc::clone(&fresh),
             fetched_at: Instant::now(),
         });
         Ok(fresh)
     }
 
-    pub async fn refresh_token(&self) -> Result<String> {
+    pub async fn refresh_token(&self) -> Result<Arc<String>> {
+        let fresh = Arc::new(fetch_access_token(&self.http).await?);
         let mut guard = self.cache.write().await;
-        let fresh = fetch_access_token(&self.http).await?;
         *guard = Some(CachedToken {
-            value: fresh.clone(),
+            value: Arc::clone(&fresh),
             fetched_at: Instant::now(),
         });
         Ok(fresh)

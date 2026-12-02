@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
@@ -18,12 +19,17 @@ use tower_http::cors::CorsLayer;
 use crate::auth::TokenProvider;
 use crate::config::{AppConfig, GoogleConfig};
 use crate::storage::Storage;
+use crate::thought_cache::{
+    build_openai_usage_chunk, build_vertex_request_from_openai, translate_vertex_json_to_openai,
+    translate_vertex_sse_to_openai_chunk, StreamTranslationState, ThoughtSignatureCache,
+};
 use crate::usage::{self, UsageMetadata};
 
 pub struct ServerState {
     pub config: AppConfig,
     pub http: reqwest::Client,
     pub tokens: TokenProvider,
+    pub thought_cache: ThoughtSignatureCache,
     pub storage: Storage,
     pub log_tx: Option<mpsc::UnboundedSender<String>>,
 }
@@ -36,9 +42,16 @@ impl ServerState {
     }
 }
 
+/// Build an ultra-low-latency HTTP/2 + TCP_NODELAY pooled client for Vertex AI.
 pub fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(240))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(240))
+        .pool_idle_timeout(Duration::from_secs(300))
+        .pool_max_idle_per_host(16)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_while_idle(true)
         .user_agent(concat!("neon-gateway/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("Could not create HTTP client")
@@ -85,48 +98,44 @@ pub fn validate_model_id(model_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Build the Vertex AI native OpenAI-compatible Chat Completions endpoint.
-pub fn build_openai_endpoint(config: &GoogleConfig) -> Result<String> {
+/// Strip optional `google/` prefix and validate the publisher model ID.
+pub fn resolve_vertex_model_id(requested: &str, default_model: &str) -> Result<String> {
+    let raw = if requested.trim().is_empty() {
+        default_model.trim()
+    } else {
+        requested.trim()
+    };
+    let clean = raw.strip_prefix("google/").unwrap_or(raw);
+    validate_model_id(clean)?;
+    Ok(clean.to_string())
+}
+
+/// Build the native Vertex AI Gemini REST endpoint (`:streamGenerateContent?alt=sse` or `:generateContent`).
+pub fn build_vertex_native_endpoint(
+    config: &GoogleConfig,
+    model_id: &str,
+    stream: bool,
+) -> Result<String> {
     validate_project_id(&config.project_id)?;
     validate_location(&config.location)?;
+    validate_model_id(model_id)?;
 
     let host = if config.location == "global" {
         "https://aiplatform.googleapis.com".to_string()
     } else {
         format!("https://{}-aiplatform.googleapis.com", config.location)
     };
+    let encoded_model = urlencoding::encode(model_id);
+    let suffix = if stream {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+
     Ok(format!(
-        "{host}/v1/projects/{}/locations/{}/endpoints/openapi/chat/completions",
+        "{host}/v1/projects/{}/locations/{}/publishers/google/models/{encoded_model}:{suffix}",
         config.project_id, config.location
     ))
-}
-
-/// Normalize an OpenAI `model` field into Vertex AI's `{publisher}/{model}` form.
-pub fn normalize_openai_model(requested: &str, default_model: &str) -> Result<String> {
-    let trimmed = requested.trim();
-    let target = if trimmed.is_empty() {
-        default_model.trim()
-    } else {
-        trimmed
-    };
-    if target.is_empty() {
-        bail!("No model ID specified in request or settings.");
-    }
-
-    if let Some((publisher, model)) = target.split_once('/') {
-        if publisher.is_empty()
-            || !publisher
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
-            bail!("Invalid model publisher prefix: {publisher}");
-        }
-        validate_model_id(model)?;
-        Ok(format!("{publisher}/{model}"))
-    } else {
-        validate_model_id(target)?;
-        Ok(format!("google/{target}"))
-    }
 }
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
@@ -145,15 +154,22 @@ pub async fn run_server_with_shutdown(
     shutdown_rx: oneshot::Receiver<()>,
     log_tx: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<()> {
-    let _ = build_openai_endpoint(&config.google)?;
+    validate_project_id(&config.google.project_id)?;
+    validate_location(&config.google.location)?;
+
     let bind_addr = format!("{}:{}", config.server.host, config.server.port);
     let http = build_http_client()?;
     let tokens = TokenProvider::new(http.clone());
+    let thought_cache = ThoughtSignatureCache::new();
+
+    // Pre-warm OAuth token immediately and keep it fresh in the background.
+    let refresher = tokens.spawn_background_refresher(log_tx.clone());
 
     let state = Arc::new(ServerState {
         config,
         http,
         tokens,
+        thought_cache,
         storage,
         log_tx: log_tx.clone(),
     });
@@ -164,7 +180,9 @@ pub async fn run_server_with_shutdown(
         .with_context(|| format!("Could not bind local API server to {bind_addr}"))?;
 
     if let Some(tx) = &log_tx {
-        let _ = tx.send(format!("Gateway listening on http://{bind_addr}/v1"));
+        let _ = tx.send(format!(
+            "Zero-latency HTTP/2 gateway (thoughtSignature enabled) listening on http://{bind_addr}/v1"
+        ));
     }
 
     axum::serve(listener, app)
@@ -173,6 +191,8 @@ pub async fn run_server_with_shutdown(
         })
         .await
         .context("Local API server exited with an error")?;
+
+    refresher.abort();
 
     if let Some(tx) = &log_tx {
         let _ = tx.send("Gateway stopped.".to_string());
@@ -233,6 +253,8 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> impl IntoRespo
         "status": "ok",
         "service": "neon-gateway",
         "version": env!("CARGO_PKG_VERSION"),
+        "http2_pool": true,
+        "thought_signature_cache_entries": state.thought_cache.len(),
         "project_id": state.config.google.project_id,
         "location": state.config.google.location,
         "default_model": state.config.google.default_model
@@ -294,8 +316,10 @@ async fn model_detail_handler(
 async fn chat_completions_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(mut payload): Json<Value>,
+    Json(openai_payload): Json<Value>,
 ) -> Response {
+    let started = Instant::now();
+
     if !verify_api_key(&headers, &state.config.server.api_key) {
         state.log("POST /v1/chat/completions -> 401 Unauthorized");
         return openai_error(
@@ -305,25 +329,13 @@ async fn chat_completions_handler(
         );
     }
 
-    let endpoint = match build_openai_endpoint(&state.config.google) {
-        Ok(url) => url,
-        Err(err) => {
-            state.log(format!("Config error: {err}"));
-            return openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Server configuration error: {err}"),
-                "server_error",
-            );
-        }
-    };
-
-    let requested_model = payload
+    let requested_model = openai_payload
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let normalized_model =
-        match normalize_openai_model(requested_model, &state.config.google.default_model) {
-            Ok(model) => model,
+    let model_id =
+        match resolve_vertex_model_id(requested_model, &state.config.google.default_model) {
+            Ok(m) => m,
             Err(err) => {
                 state.log(format!("Invalid model in request: {err}"));
                 return openai_error(
@@ -334,32 +346,42 @@ async fn chat_completions_handler(
             }
         };
 
-    let is_stream = payload
+    let is_stream = openai_payload
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_usage = openai_payload
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("model".to_string(), Value::String(normalized_model.clone()));
-        if is_stream {
-            if matches!(obj.get("stream_options"), None | Some(Value::Null)) {
-                obj.insert("stream_options".to_string(), json!({"include_usage": true}));
-            }
-        } else if matches!(obj.get("stream_options"), Some(Value::Null)) {
-            obj.remove("stream_options");
+    let endpoint = match build_vertex_native_endpoint(&state.config.google, &model_id, is_stream) {
+        Ok(url) => url,
+        Err(err) => {
+            state.log(format!("Endpoint error: {err}"));
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err.to_string(),
+                "server_error",
+            );
         }
-    } else {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "Request body must be a JSON object.",
-            "invalid_request_error",
-        );
-    }
+    };
 
-    let upstream = match send_vertex_openai_request(&state, &endpoint, &payload).await {
+    let vertex_body = match build_vertex_request_from_openai(&openai_payload, &state.thought_cache)
+    {
+        Ok(body) => body,
+        Err(err) => {
+            state.log(format!("Translation error: {err}"));
+            return openai_error(StatusCode::BAD_REQUEST, err, "invalid_request_error");
+        }
+    };
+
+    let pre_upstream_us = started.elapsed().as_micros();
+    let upstream = match send_vertex_request(&state, &endpoint, &vertex_body, is_stream).await {
         Ok(resp) => resp,
         Err(err) => {
-            state.log(format!("Upstream error ({normalized_model}): {err:#}"));
+            state.log(format!("Upstream error ({model_id}): {err:#}"));
             return openai_error(
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to reach Vertex AI: {err:#}"),
@@ -368,6 +390,7 @@ async fn chat_completions_handler(
         }
     };
 
+    let ttfb_ms = started.elapsed().as_millis();
     let upstream_status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
 
@@ -384,16 +407,13 @@ async fn chat_completions_handler(
         }
 
         state.log(format!(
-            "POST /v1/chat/completions ({normalized_model}) -> {upstream_status}"
+            "POST /v1/chat/completions ({model_id}) -> {upstream_status} ({ttfb_ms} ms)"
         ));
-        if let Ok(parsed) = serde_json::from_str::<Value>(&error_text) {
-            return (upstream_status, Json(parsed)).into_response();
-        }
         return openai_error(upstream_status, error_text, "upstream_error");
     }
 
     state.log(format!(
-        "POST /v1/chat/completions ({normalized_model}, stream={is_stream}) -> 200 OK"
+        "POST /v1/chat/completions ({model_id}, stream={is_stream}) -> 200 OK · TTFB {ttfb_ms} ms · proxy {pre_upstream_us} µs"
     ));
 
     if !is_stream {
@@ -407,53 +427,104 @@ async fn chat_completions_handler(
                 );
             }
         };
-        if let Ok(parsed) = serde_json::from_str::<Value>(&body_text) {
-            if let Some(usage_meta) = extract_openai_usage(&parsed) {
-                let cost = usage::estimate_cost(&usage_meta, &state.config.cost);
-                let _ = state.storage.add_usage(&normalized_model, &usage_meta, cost);
+        let parsed: Value = match serde_json::from_str(&body_text) {
+            Ok(v) => v,
+            Err(err) => {
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Vertex AI returned invalid JSON: {err}"),
+                    "upstream_error",
+                );
             }
-            return (upstream_status, Json(parsed)).into_response();
+        };
+
+        let (openai_resp, usage_meta) =
+            translate_vertex_json_to_openai(&parsed, &model_id, &state.thought_cache);
+        if let Some(u) = usage_meta {
+            record_usage_async(
+                state.storage.clone(),
+                model_id,
+                u,
+                state.config.cost.clone(),
+            );
         }
-        return Response::builder()
-            .status(upstream_status)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body_text))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return (StatusCode::OK, Json(openai_resp)).into_response();
     }
 
-    // Streaming SSE passthrough with zero buffering delay + passive usage capture.
-    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(32);
+    // Streaming SSE translation: Vertex AI SSE -> OpenAI SSE with thoughtSignature caching.
+    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(64);
+    let thought_cache = state.thought_cache.clone();
     let storage = state.storage.clone();
     let cost_config = state.config.cost.clone();
-    let model_for_log = normalized_model;
+    let model_for_stream = model_id;
 
     tokio::spawn(async move {
         let mut upstream_stream = upstream.bytes_stream();
-        let mut line_buf: Vec<u8> = Vec::new();
-        let mut last_usage: Option<UsageMetadata> = None;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut stream_state = StreamTranslationState::new(model_for_stream.clone(), include_usage);
 
         while let Some(chunk_res) = upstream_stream.next().await {
             match chunk_res {
-                Ok(chunk) => {
-                    scan_sse_for_usage(&mut line_buf, &chunk, &mut last_usage);
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        break;
+                Ok(bytes) => {
+                    pending.extend_from_slice(&bytes);
+                    while let Some(nl) = pending.iter().position(|b| *b == b'\n') {
+                        let line_bytes: Vec<u8> = pending.drain(..=nl).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let line = line.trim_end_matches(&['\r', '\n'][..]);
+                        if line.is_empty() {
+                            if !data_lines.is_empty() {
+                                let joined = data_lines.join("\n");
+                                data_lines.clear();
+                                if let Some(chunk_json) = translate_vertex_sse_to_openai_chunk(
+                                    &joined,
+                                    &thought_cache,
+                                    &mut stream_state,
+                                ) {
+                                    let frame = format!("data: {chunk_json}\n\n");
+                                    if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if let Some(data) = line.strip_prefix("data:") {
+                            data_lines.push(data.trim_start().to_string());
+                        }
                     }
                 }
                 Err(err) => {
                     let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
-                    break;
+                    return;
                 }
             }
         }
 
-        if !line_buf.is_empty() {
-            scan_sse_line(&line_buf, &mut last_usage);
+        // Flush any remaining partial line at EOF
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            if let Some(data) = line.trim().strip_prefix("data:") {
+                data_lines.push(data.trim_start().to_string());
+            }
+        }
+        if !data_lines.is_empty() {
+            let joined = data_lines.join("\n");
+            if let Some(chunk_json) =
+                translate_vertex_sse_to_openai_chunk(&joined, &thought_cache, &mut stream_state)
+            {
+                let frame = format!("data: {chunk_json}\n\n");
+                let _ = tx.send(Ok(Bytes::from(frame))).await;
+            }
         }
 
-        if let Some(usage_meta) = last_usage {
-            let cost = usage::estimate_cost(&usage_meta, &cost_config);
-            let _ = storage.add_usage(&model_for_log, &usage_meta, cost);
+        // Emit final OpenAI usage chunk if requested
+        if let Some(usage_chunk) = build_openai_usage_chunk(&stream_state) {
+            let frame = format!("data: {usage_chunk}\n\n");
+            let _ = tx.send(Ok(Bytes::from(frame))).await;
+        }
+        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+
+        if let Some(usage_meta) = stream_state.last_usage {
+            record_usage_async(storage, model_for_stream, usage_meta, cost_config);
         }
     });
 
@@ -461,14 +532,28 @@ async fn chat_completions_handler(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn send_vertex_openai_request(
+fn record_usage_async(
+    storage: Storage,
+    model_id: String,
+    usage_meta: UsageMetadata,
+    cost_config: crate::config::CostConfig,
+) {
+    tokio::task::spawn_blocking(move || {
+        let cost = usage::estimate_cost(&usage_meta, &cost_config);
+        let _ = storage.add_usage(&model_id, &usage_meta, cost);
+    });
+}
+
+async fn send_vertex_request(
     state: &ServerState,
     endpoint: &str,
     payload: &Value,
+    is_stream: bool,
 ) -> Result<reqwest::Response> {
     for attempt in 0..2 {
         let token = if attempt == 0 {
@@ -477,16 +562,22 @@ async fn send_vertex_openai_request(
             state.tokens.refresh_token().await?
         };
 
-        let response = state
+        let mut req = state
             .http
             .post(endpoint)
-            .bearer_auth(token)
+            .bearer_auth(token.as_str())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header("x-goog-user-project", &state.config.google.project_id)
-            .json(payload)
+            .json(payload);
+
+        if is_stream {
+            req = req.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
+
+        let response = req
             .send()
             .await
-            .context("HTTP request to Vertex AI OpenAI endpoint failed")?;
+            .context("HTTP request to Vertex AI failed")?;
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
             continue;
@@ -495,58 +586,4 @@ async fn send_vertex_openai_request(
     }
 
     bail!("Vertex AI authentication failed after token refresh")
-}
-
-fn scan_sse_for_usage(line_buf: &mut Vec<u8>, chunk: &[u8], last_usage: &mut Option<UsageMetadata>) {
-    line_buf.extend_from_slice(chunk);
-    while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
-        let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
-        scan_sse_line(&line_bytes, last_usage);
-    }
-}
-
-fn scan_sse_line(line_bytes: &[u8], last_usage: &mut Option<UsageMetadata>) {
-    let line = String::from_utf8_lossy(line_bytes);
-    let trimmed = line.trim();
-    if let Some(data) = trimmed.strip_prefix("data:") {
-        let data = data.trim();
-        if data == "[DONE]" || data.is_empty() {
-            return;
-        }
-        if let Ok(value) = serde_json::from_str::<Value>(data) {
-            if let Some(usage) = extract_openai_usage(&value) {
-                *last_usage = Some(usage);
-            }
-        }
-    }
-}
-
-pub fn extract_openai_usage(value: &Value) -> Option<UsageMetadata> {
-    let usage = value.get("usage")?;
-    if usage.is_null() {
-        return None;
-    }
-    let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64);
-    let output_tokens = usage.get("completion_tokens").and_then(Value::as_u64);
-    let total_tokens = usage.get("total_tokens").and_then(Value::as_u64);
-    let cached_content_tokens = usage
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let reasoning_tokens = usage
-        .get("completion_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_u64);
-
-    if prompt_tokens.is_none() && output_tokens.is_none() && total_tokens.is_none() {
-        return None;
-    }
-
-    Some(UsageMetadata {
-        prompt_tokens,
-        output_tokens,
-        total_tokens,
-        cached_content_tokens,
-        reasoning_tokens,
-    })
 }
